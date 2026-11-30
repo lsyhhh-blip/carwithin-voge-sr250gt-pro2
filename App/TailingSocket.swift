@@ -101,6 +101,34 @@ final class TailingSocket: @unchecked Sendable {
         }
     }
 
+    /// 接受任意来源的连接，并回报对端 IPv4 点分字符串。
+    /// VOGE 仪表作为热点时，回连来源不一定是事先 guessed 的网关地址，硬按 IP 过滤会把会话静默丢掉。
+    func acceptAny() throws -> (socket: TailingSocket, peer: String) {
+        let fd = try duplicate()
+        defer { release(fd) }
+        while true {
+            try wait(fd, events: Int16(POLLIN), deadline: nil, operation: CWL("等待仪表连接"))
+            var address = sockaddr_in()
+            var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let accepted = withUnsafeMutablePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.accept(fd, $0, &length) }
+            }
+            if accepted < 0 {
+                if errno == EAGAIN || errno == EINTR { continue }
+                throw TailingError.system(CWL("接受 TCP"), errno)
+            }
+            guard address.sin_family == sa_family_t(AF_INET) else {
+                Darwin.close(accepted)
+                continue
+            }
+            let raw = UInt32(bigEndian: address.sin_addr.s_addr)
+            let peer = "\((raw >> 24) & 0xFF).\((raw >> 16) & 0xFF).\((raw >> 8) & 0xFF).\(raw & 0xFF)"
+            let socket = TailingSocket(accepted)
+            do { try Self.configure(accepted); return (socket, peer) }
+            catch { socket.close(); throw error }
+        }
+    }
+
     func readExactly(_ count: Int, timeout: TimeInterval? = 10, waitForFirstByte: Bool = false) throws -> Data {
         guard count >= 0, count <= 8 * 1_024 * 1_024 else {
             throw TailingError.protocolFailure(CWL("TCP 读取长度异常"))

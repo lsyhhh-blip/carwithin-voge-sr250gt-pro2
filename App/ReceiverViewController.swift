@@ -277,9 +277,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let headUnitOutput = ChoiceMenu(items: HeadUnitOutput.menuOrder.map(\.title))
     private enum HeadUnitOutput: Int {
         // Persisted in headUnitOutputV2. Append new modes after existing values.
-        case browser, carLife, airPlay, tailing, ninebot, zeeho, ninebotSeven, ninebot43, zeehoSEPlus, zeehoAE2, cfmoto5, cfmoto62, cfmoto700MT, cfmoto800MT, cfmoto675SRR, benelliTRK, vogeDS800X, zontes368E, zontes368G, zontes703RR, qjSRT550, kove625X, moriniXCape1200, kove450Rally, kove800X, shouqu, zeehoAE4i, koveInstrument
+        case browser, carLife, airPlay, tailing, ninebot, zeeho, ninebotSeven, ninebot43, zeehoSEPlus, zeehoAE2, cfmoto5, cfmoto62, cfmoto700MT, cfmoto800MT, cfmoto675SRR, benelliTRK, vogeDS800X, zontes368E, zontes368G, zontes703RR, qjSRT550, kove625X, moriniXCape1200, kove450Rally, kove800X, shouqu, zeehoAE4i, koveInstrument, vogeDS625X, vogeSR250GTPro2
         // Display order is independent of the persisted raw values above.
-        static let menuOrder: [Self] = [.browser, .carLife, .airPlay, .ninebot43, .ninebot, .ninebotSeven, .tailing, .zeeho, .zeehoSEPlus, .zeehoAE2, .zeehoAE4i, .cfmoto5, .cfmoto62, .cfmoto700MT, .cfmoto800MT, .cfmoto675SRR, .shouqu, .benelliTRK, .vogeDS800X, .zontes368E, .zontes368G, .zontes703RR, .qjSRT550, .kove625X, .koveInstrument, .moriniXCape1200, .kove450Rally, .kove800X]
+        static let menuOrder: [Self] = [.browser, .carLife, .airPlay, .ninebot43, .ninebot, .ninebotSeven, .tailing, .zeeho, .zeehoSEPlus, .zeehoAE2, .zeehoAE4i, .cfmoto5, .cfmoto62, .cfmoto700MT, .cfmoto800MT, .cfmoto675SRR, .shouqu, .benelliTRK, .vogeDS800X, .vogeDS625X, .vogeSR250GTPro2, .zontes368E, .zontes368G, .zontes703RR, .qjSRT550, .kove625X, .koveInstrument, .moriniXCape1200, .kove450Rally, .kove800X]
         var menuIndex: Int { Self.menuOrder.firstIndex(of: self)! }
         var title: String {
             switch self {
@@ -323,6 +323,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             case .cfmoto675SRR: return .cfmoto675SRR
             case .benelliTRK: return .benelliTRK
             case .vogeDS800X: return .vogeDS800X
+            case .vogeDS625X: return .vogeDS625X
+            case .vogeSR250GTPro2: return .vogeSR250GTPro2
             case .zontes368E: return .zontes368E
             case .zontes368G: return .zontes368G
             case .zontes703RR: return .zontes703RR
@@ -781,6 +783,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             guard let self, self.running, self.outputMode.cfmoto else { return }
             self.updateCfmotoStatus(message)
         }
+        receiver.onCfmotoMediaSize = { [weak self] width, height in
+            self?.instrumentReportedSize(width: width, height: height)
+        }
         receiver.onNinebotState = { [weak self] message in
             guard let self, self.running, self.outputMode.ninebotMode != nil else { return }
             self.updateNinebotStatus(message)
@@ -962,12 +967,21 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// The screen CWL("跟随车机") sizes for: reported in this run, else the ticked or latest saved one.
     private var targetScreen: CarScreen? { outputMode == .browser ? reportedScreen ?? CarScreenStore.preferred() : nil }
 
+    /// voge 仪表在采集配置里自报的画面尺寸：第一次自报若和 CarPlay 显示尺寸不一致，
+    /// 就以仪表为准重启一次 CarPlay，避免等比缩小后的上下黑边。
+    private var vogeInstrumentSize: (width: Int, height: Int)?  // 仪表自报尺寸
+    private var vogeSizeApplied = false
+
     /// Size, frame rate and codec for the next session from the settings, the known head-unit
     /// screen and any lighter level chosen by CWL("自动重启").
     private func planDisplay(for screen: CarScreen?) -> DisplayPlan {
         if let profile = outputMode.motorcycleProfile {
             let icon = ReceiverConfiguration.iconSizes[max(0, iconSizeControl.selectedSegmentIndex)].widthMM
-            return DisplayPlan(width: profile.width, height: profile.height, fps: 30, codec: .h264, iconWidthMM: icon)
+            // voge 仪表自报尺寸才是真实面板尺寸；拿不到时退回车型默认值。
+            let reported = profile.pxcProfile.voge ? vogeInstrumentSize : nil
+            return DisplayPlan(width: reported?.width ?? profile.width,
+                               height: reported?.height ?? profile.height,
+                               fps: 30, codec: .h264, iconWidthMM: icon)
         }
         if let cfmoto = cfmotoProfile {
             let icon = ReceiverConfiguration.iconSizes[max(0, iconSizeControl.selectedSegmentIndex)].widthMM
@@ -1643,7 +1657,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
     @objc private func toggleReceiver() {
         if running || waitingForNetwork { stop(); return }
-        if !restartingAutomatically { networkRestartCount = 0 }
+        if !restartingAutomatically { networkRestartCount = 0; vogeSizeApplied = false }
         clearStartupHint()
         updateCheckTask?.cancel()
         view.endEditing(true)
@@ -2092,6 +2106,20 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         scheduleScreenAdaptation()
     }
 
+    /// 仪表自报的画面尺寸和当前 CarPlay 显示尺寸不一致时，按仪表重启一次。
+    private func instrumentReportedSize(width: Int, height: Int) {
+        guard running, modeControl.selectedSegmentIndex == 1,
+              let profile = outputMode.motorcycleProfile, profile.pxcProfile.voge else { return }
+        guard !vogeSizeApplied else { return }
+        let current = liveDisplay ?? planDisplay(for: targetScreen)
+        func near(_ a: Int, _ b: Int) -> Bool { abs(a - b) * 50 <= max(a, b) }
+        guard !(near(current.width, width) && near(current.height, height)) else { return }
+        vogeSizeApplied = true
+        vogeInstrumentSize = (width, height)
+        log(CWL("仪表自报 {1}×{2}，CarPlay 当前 {3}×{4} 不一致，按仪表尺寸重启一次", [String(describing: width), String(describing: height), String(describing: current.width), String(describing: current.height)]))
+        restartCarPlay(reason: CWL("对齐仪表自报尺寸 {1}×{2}", [String(describing: width), String(describing: height)]))
+    }
+
     private func scheduleScreenAdaptation() {
         screenAdaptation?.cancel(); screenAdaptation = nil
         guard running, reportedScreen != nil, modeControl.selectedSegmentIndex == 1 else { return }
@@ -2224,7 +2252,7 @@ extension ReceiverViewController {
             (CWL("极核"), [.zeeho, .zeehoSEPlus, .zeehoAE2, .zeehoAE4i]),
             (CWL("春风"), [.cfmoto5, .cfmoto62, .cfmoto700MT, .cfmoto800MT, .cfmoto675SRR]),
             (CWL("首驱"), [.shouqu]),
-            (CWL("贝纳利"), [.benelliTRK]), (CWL("无极"), [.vogeDS800X]),
+            (CWL("贝纳利"), [.benelliTRK]), (CWL("无极"), [.vogeDS800X, .vogeDS625X, .vogeSR250GTPro2]),
             (CWL("升仕"), [.zontes368E, .zontes368G, .zontes703RR]),
             (CWL("钱江"), [.qjSRT550]), (CWL("凯越"), [.kove625X, .koveInstrument, .kove450Rally, .kove800X]),
             (CWL("摩托莫里尼"), [.moriniXCape1200])
@@ -3484,12 +3512,34 @@ extension ReceiverViewController {
         let model = withUnsafeBytes(of: &system.machine) {
             String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
         }
-        return SettingsSection(CWL("诊断信息"), [
+        return SettingsSection(footer: CWL("侧载包若缺少内置 MFi 身份，可通过「文件 → 我的 iPhone → CarWithin → IdentityImport」放入 certificate.p7b、leaf.cer、private.x963 后点上面这项导入；导入后写入 Keychain，无需再次导入。"), [
             .page(CWL("日志"), icon: ("doc.text.fill", .systemGray)) { [unowned self] in self.logPage() },
             .info(CWL("浏览器页面"), BrowserReceiverPage.version),
             .info(CWL("设备"), "\(model) · iOS \(UIDevice.current.systemVersion)"),
-            .info(CWL("MFi 身份"), identity != nil ? CWL("已载入") : CWL("未载入"))
+            .info(CWL("MFi 身份"), identity != nil ? CWL("已载入") : CWL("未载入")),
+            .action(CWL("导入 MFi 身份（从“文件”）"), icon: ("square.and.arrow.down", .systemBlue)) { [unowned self] in
+                self.importIdentityFromDocuments()
+            }
         ])
+    }
+
+    /// 侧载构建没有 `--import-mfi-identity` 启动参数可用，这里提供界面入口：
+    /// 读取 Documents/IdentityImport 下的三个文件，验证 ECDSA 后写入 Keychain。
+    private func importIdentityFromDocuments() {
+        view.endEditing(true)
+        do {
+            identity = try AccessoryIdentityStore.importFromDocuments()
+            startButton.isEnabled = true
+            if !running { statusLabel.text = CWL("准备就绪") }
+            log(CWL("MFi 身份验证通过并已保存到本机 Keychain（界面导入）"))
+            saveIdentityImportResult(CWL("success: 界面导入 MFi 身份"))
+            alert(CWL("导入成功"), CWL("MFi 身份已验证并保存到 Keychain，可正常启动。"))
+        } catch {
+            log(CWL("界面导入 MFi 身份失败：{1}", [String(describing: error.localizedDescription)]))
+            saveIdentityImportResult("failure: \(error.localizedDescription)")
+            alert(CWL("导入失败"), CWL("请确认「文件 → 我的 iPhone → CarWithin → IdentityImport」中已放入 certificate.p7b、leaf.cer、private.x963。错误：{1}", [String(describing: error.localizedDescription)]))
+        }
+        reloadVisibleSettings()
     }
 
     private func diagnosticsPage() -> SettingsPageController {

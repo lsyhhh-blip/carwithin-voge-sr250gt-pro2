@@ -1,3 +1,5 @@
+> **本分支说明**：这是 CarWithin 的个人分支，新增了 **无极 26 款 SR250GT Pro 二代** 车型支持，把投屏分辨率定为 **1024×500**，避免仪表底部的油量/水温状态栏遮挡 CarPlay 画面。改动细节见 [VOGE SR250GT Pro 二代适配说明](README-VOGE-SR250GT-PRO2.md)。
+
 # CarWithin
 
 [English](README.en.md) · **简体中文**

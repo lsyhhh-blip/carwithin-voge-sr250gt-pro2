@@ -67,6 +67,8 @@ final class NativeReceiver {
     private let cfmoto5 = CfmotoOutput(name: "cfmoto5")
     private let cfmoto62 = CfmotoOutput(name: "cfmoto62")
     var onCfmotoState: ((String) -> Void)?
+    /// Main thread: 仪表在采集配置里自报的画面尺寸（voge 用来对齐 CarPlay 显示尺寸）。
+    var onCfmotoMediaSize: ((Int, Int) -> Void)?
     private let tailing = TailingOutput()
     var onTailingState: ((String) -> Void)?
     private lazy var carLink = CarLinkRelay(queue: queue)
@@ -171,7 +173,10 @@ final class NativeReceiver {
                         model: "iPhone", systemVersion: ProcessInfo.processInfo.operatingSystemVersionString,
                         width: configuration.width, height: configuration.height, rotation: 1)
                     self.motorcyclePXC.start(localAddress: configuration.address, targetAddress: address, phone: phone,
-                        profile: profile.pxcProfile, onState: state, onLog: log, requestKeyframe: keyframe)
+                        profile: profile.pxcProfile, onState: state, onLog: log, requestKeyframe: keyframe,
+                        onNegotiatedSize: { [weak self] width, height in
+                            DispatchQueue.main.async { self?.onCfmotoMediaSize?(width, height) }
+                        })
                 } else {
                     let target = address.isEmpty ? (PxcConnection.gateway(for: configuration.address) ?? profile.defaultAddress) : address
                     self.motorcycle.start(localAddress: configuration.address, targetAddress: target,

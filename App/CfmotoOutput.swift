@@ -19,6 +19,13 @@ struct CfmotoProfile: Equatable {
     let label: String
 
     var discoversEasyConn = false
+    /// 无极 VOGE DS625X：走 VogeConnection（只监听、仪表回连、固定包名与 UUID）。
+    var voge = false
+    /// VOGE 回给仪表的尺寸是否按 16 对齐。1024×520 这类非 16 倍高的面板要关掉，只做偶数对齐。
+    var vogeAlign16 = true
+    /// 仪表自己画在画面之上的底部状态栏（油量/水温那条）占掉的高度。
+    /// 大于 0 时把整幅画面向上平移这么多像素，多出来的底部黑边正好被那条栏盖住。
+    var vogeBottomReserve = 0
 
     static let fiveInch = CfmotoProfile(width: 800, height: 386, fps: 25, bitrate: 2_500_000, label: "春风 5 寸")
     static let sixInch = CfmotoProfile(width: 1024, height: 515, fps: 30, bitrate: 4_500_000, label: "春风 6.2 寸")
@@ -30,8 +37,12 @@ struct CfmotoProfile: Equatable {
 
     /// 极核 AE2 逻辑：只保证偶数，不按 16 对齐。
     /// 800×386 → 800×386，1024×515 → 1024×516。
+    /// VOGE 那条协议规定回给仪表的是 16 对齐，独立走 vogeWidth/vogeHeight。
     var pxcWidth: Int { width & ~1 }
     var pxcHeight: Int { height % 2 == 0 ? height : height + 1 }
+    var vogeAlign: Int { vogeAlign16 ? 16 : 2 }
+    var vogeWidth: Int { width & ~(vogeAlign - 1) }
+    var vogeHeight: Int { height & ~(vogeAlign - 1) }
 
     /// 极核码率公式：2.5 Mbit/s @25 FPS，按协商帧率线性换算。
     static func bitrate(for fps: Int) -> Int { 2_500_000 * max(1, fps) / 25 }
@@ -52,11 +63,13 @@ final class CfmotoOutput {
 
     func start(localAddress: String, targetAddress: String, phone: TailingPhoneInfo, profile: CfmotoProfile,
                onState: @escaping (String) -> Void, onLog: @escaping (String) -> Void,
-               requestKeyframe: @escaping () -> Void, onGiveUp: (() -> Void)? = nil) {
+               requestKeyframe: @escaping () -> Void, onGiveUp: (() -> Void)? = nil,
+               onNegotiatedSize: ((Int, Int) -> Void)? = nil) {
         stop()
         let next = Session(queue: queue, localAddress: localAddress, targetAddress: targetAddress,
                            phone: phone, profile: profile,
-                           onState: onState, onLog: onLog, requestKeyframe: requestKeyframe, onGiveUp: onGiveUp)
+                           onState: onState, onLog: onLog, requestKeyframe: requestKeyframe, onGiveUp: onGiveUp,
+                           onNegotiatedSize: onNegotiatedSize)
         session = next
         next.start()
     }
@@ -80,6 +93,7 @@ final class CfmotoOutput {
         let onLog: (String) -> Void
         let requestKeyframe: () -> Void
         let onGiveUp: (() -> Void)?
+        let onNegotiatedSize: ((Int, Int) -> Void)?
         private let lock = NSLock()
         private var cancelled = false
         private var acceptingFrames = true
@@ -98,10 +112,12 @@ final class CfmotoOutput {
         /// 协商前用 profile 的默认值（5 寸 25 FPS / 2.5 Mbit/s），协商后用仪表报的 fps 换算。
         private var effectiveFps: Int
         private var effectiveBitrate: Int
-        private var connection: PxcConnection?
+        private var connection: (any InstrumentVideoSession)?
         private var decoder: TailingH264Decoder?
         private var encoder: H264Encoder?
         private var scaledBuffer: CVPixelBuffer?
+        /// VOGE 整幅上移用的目标缓冲（解码输出是 32BGRA，逐行拷即可，比走 CoreImage 便宜得多）。
+        private var shiftBuffer: CVPixelBuffer?
         private var scaledBufferSize = (0, 0)
         private var parameters = VideoParameterSets(codec: .h264)
         private var waitingForIDR = true
@@ -113,20 +129,22 @@ final class CfmotoOutput {
 
         init(queue: DispatchQueue, localAddress: String, targetAddress: String, phone: TailingPhoneInfo,
              profile: CfmotoProfile, onState: @escaping (String) -> Void, onLog: @escaping (String) -> Void,
-             requestKeyframe: @escaping () -> Void, onGiveUp: (() -> Void)? = nil) {
+             requestKeyframe: @escaping () -> Void, onGiveUp: (() -> Void)? = nil,
+             onNegotiatedSize: ((Int, Int) -> Void)? = nil) {
             self.queue = queue
             self.localAddress = localAddress
             self.targetAddress = targetAddress
             self.phone = phone
             self.profile = profile
-            self.encodeWidth = profile.pxcWidth
-            self.encodeHeight = profile.pxcHeight
+            self.encodeWidth = profile.voge ? profile.vogeWidth : profile.pxcWidth
+            self.encodeHeight = profile.voge ? profile.vogeHeight : profile.pxcHeight
             self.effectiveFps = profile.fps
             self.effectiveBitrate = profile.bitrate
             self.onState = onState
             self.onLog = onLog
             self.requestKeyframe = requestKeyframe
             self.onGiveUp = onGiveUp
+            self.onNegotiatedSize = onNegotiatedSize
         }
 
         func start() {
@@ -137,8 +155,18 @@ final class CfmotoOutput {
                 var disconnectedSince: TimeInterval?
                 let maxReconnectDuration: TimeInterval = 180
                 while active {
-                    let conn = PxcConnection(localIP: localAddress, targetIP: targetAddress,
-                                             phone: phone, dashboard: profile.label, discoversEasyConn: profile.discoversEasyConn, log: onLog)
+                    // VOGE 走独立会话：只监听、由仪表回连，包名与 HUID 都是仪表认死的值。
+                    let conn: any InstrumentVideoSession = profile.voge
+                        ? VogeConnection(localIP: localAddress, targetIP: targetAddress,
+                                         phone: phone, dashboard: profile.label,
+                                         pixelAlign: profile.vogeAlign,
+                                         initialSize: .init(width: profile.vogeWidth,
+                                                            height: profile.vogeHeight,
+                                                            fps: profile.fps),
+                                         log: onLog)
+                        : PxcConnection(localIP: localAddress, targetIP: targetAddress,
+                                        phone: phone, dashboard: profile.label,
+                                        discoversEasyConn: profile.discoversEasyConn, log: onLog)
                     guard installConnection(conn) else { break }
                     do {
                         try conn.start()
@@ -149,13 +177,14 @@ final class CfmotoOutput {
                             encodeHeight = size.height
                             // 极核逻辑：用仪表报的 fps，码率按 2.5 Mbit/s @25 FPS 线性换算。
                             // 例：仪表报 25 → 2.5 Mbit/s，报 30 → 3.0 Mbit/s。
-                            effectiveFps = profile == .fiveInch ? size.fps : profile.fps
+                            effectiveFps = (profile == .fiveInch || profile.voge) ? size.fps : profile.fps
                             effectiveBitrate = profile == .fiveInch ? CfmotoProfile.bitrate(for: size.fps) : profile.bitrate
                             encoder?.invalidate()
                             encoder = nil
                             lastKeyframe = -.infinity
                         }
                         onLog("\(profile.label)协商尺寸 \(size.width)×\(size.height)@\(size.fps)，编码 \(effectiveFps) FPS / \(String(format: "%.1f", Double(effectiveBitrate) / 1_000_000)) Mbit/s")
+                        onNegotiatedSize?(size.width, size.height)
                         report("仪表已连接，等待 CarPlay 画面…")
                         var first = true
                         var nextFrame = ProcessInfo.processInfo.systemUptime
@@ -197,7 +226,7 @@ final class CfmotoOutput {
                         }
                     } catch {
                         if active {
-                            if profile.discoversEasyConn {
+                            if profile.discoversEasyConn && !profile.voge {
                                 onLog("\(profile.label)输出失败：\(error.localizedDescription)")
                                 break
                             }
@@ -231,8 +260,8 @@ final class CfmotoOutput {
 
         private var active: Bool { lock.withLock { !cancelled } }
 
-        private func installConnection(_ next: PxcConnection) -> Bool {
-            let previous: PxcConnection? = lock.withLock {
+        private func installConnection(_ next: any InstrumentVideoSession) -> Bool {
+            let previous: (any InstrumentVideoSession)? = lock.withLock {
                 guard !cancelled else { return nil }
                 let old = connection
                 connection = next
@@ -242,14 +271,14 @@ final class CfmotoOutput {
             return active
         }
 
-        private func clearConnection(_ target: PxcConnection) {
+        private func clearConnection(_ target: any InstrumentVideoSession) {
             lock.withLock {
                 if connection === target { connection = nil }
             }
         }
 
         private func closeCurrentConnection() {
-            let current = lock.withLock { () -> PxcConnection? in
+            let current = lock.withLock { () -> (any InstrumentVideoSession)? in
                 let old = connection
                 connection = nil
                 return old
@@ -267,7 +296,7 @@ final class CfmotoOutput {
         }
 
         func cancel() {
-            let current = lock.withLock { () -> PxcConnection? in
+            let current = lock.withLock { () -> (any InstrumentVideoSession)? in
                 cancelled = true
                 let old = connection
                 connection = nil
@@ -384,6 +413,12 @@ final class CfmotoOutput {
 
         private func fittedImage(_ image: CVPixelBuffer) throws -> CVPixelBuffer {
             let width = encodeWidth, height = encodeHeight
+            let shift = profile.vogeBottomReserve
+            let sourceWidth = CVPixelBufferGetWidth(image)
+            let sourceHeight = CVPixelBufferGetHeight(image)
+            if shift > 0, sourceWidth == width, sourceHeight == height {
+                return try shiftedUp(image, width: width, height: height, shift: min(shift, height - 1))
+            }
             if CVPixelBufferGetWidth(image) == width, CVPixelBufferGetHeight(image) == height { return image }
             let buffer: CVPixelBuffer
             if let existing = scaledBuffer, scaledBufferSize == (width, height) {
@@ -402,12 +437,53 @@ final class CfmotoOutput {
             let source = CIImage(cvPixelBuffer: image)
             let scale = min(CGFloat(width) / source.extent.width, CGFloat(height) / source.extent.height)
             let scaled = source.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            let yInset = (CGFloat(height) - scaled.extent.height) / 2
             let positioned = scaled.transformed(by: CGAffineTransform(
                 translationX: (CGFloat(width) - scaled.extent.width) / 2,
-                y: (CGFloat(height) - scaled.extent.height) / 2))
+                y: yInset))
             let bounds = CGRect(x: 0, y: 0, width: width, height: height)
             compositor.render(positioned.composited(over: CIImage(color: .black)).cropped(to: bounds),
                               to: buffer, bounds: bounds, colorSpace: CGColorSpaceCreateDeviceRGB())
+            return buffer
+        }
+
+        /// 整幅向上平移 shift 行，底部空出来的区域填黑（实车会被仪表自己的状态栏盖住）。
+        private func shiftedUp(_ image: CVPixelBuffer, width: Int, height: Int, shift: Int) throws -> CVPixelBuffer {
+            let buffer: CVPixelBuffer
+            if let existing = shiftBuffer, CVPixelBufferGetWidth(existing) == width,
+               CVPixelBufferGetHeight(existing) == height {
+                buffer = existing
+            } else {
+                var created: CVPixelBuffer?
+                let status = CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA,
+                                                 [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &created)
+                guard status == kCVReturnSuccess, let created else {
+                    throw ConfigurationError("无法分配\(profile.label)上移画面（\(status)）")
+                }
+                shiftBuffer = created
+                buffer = created
+            }
+            CVPixelBufferLockBaseAddress(image, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
+            CVPixelBufferLockBaseAddress(buffer, [])
+            defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+            guard let source = CVPixelBufferGetBaseAddress(image),
+                  let destination = CVPixelBufferGetBaseAddress(buffer) else {
+                throw ConfigurationError("无法取到\(profile.label)上移画面地址")
+            }
+            let sourceStride = CVPixelBufferGetBytesPerRow(image)
+            let destinationStride = CVPixelBufferGetBytesPerRow(buffer)
+            let copyRows = max(0, height - shift)
+            let rowBytes = min(destinationStride, sourceStride, width * 4)
+            if copyRows > 0 {
+                for row in 0..<copyRows {
+                    memcpy(destination + row * destinationStride,
+                           source + (row + shift) * sourceStride, rowBytes)
+                }
+            }
+            for row in copyRows..<height {
+                memset(destination + row * destinationStride, 0, rowBytes)
+            }
             return buffer
         }
 
@@ -434,6 +510,7 @@ final class CfmotoOutput {
             encoder?.invalidate()
             encoder = nil
             scaledBuffer = nil
+            shiftBuffer = nil
             scaledBufferSize = (0, 0)
             latest = nil
         }

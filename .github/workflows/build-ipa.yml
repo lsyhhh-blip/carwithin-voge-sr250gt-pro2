@@ -1,0 +1,47 @@
+name: Build unsigned IPA (VOGE SR250GT Pro 2)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - ".github/workflows/build-ipa.yml"
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 显示工具链
+        run: |
+          sw_vers
+          xcodebuild -version
+
+      - name: 编译（关闭代码签名）
+        run: |
+          set -e
+          xcodebuild \
+            -project TDSCarKit.xcodeproj \
+            -scheme TDSCarKit \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" CODE_SIGN_ENTITLEMENTS="" DEVELOPMENT_TEAM="" \
+            build
+
+      - name: 打包未签名 IPA
+        run: |
+          set -e
+          APP="$RUNNER_TEMP/dd/Build/Products/Release-iphoneos/TDSCarKit.app"
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry CarWithin-VOGE-SR250GTPro2-unsigned.ipa Payload
+          ls -lh CarWithin-VOGE-SR250GTPro2-unsigned.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CarWithin-VOGE-SR250GTPro2-unsigned-ipa
+          path: CarWithin-VOGE-SR250GTPro2-unsigned.ipa
